@@ -26,8 +26,63 @@ std::function<double(double,double)> Generator::imaginarytime_func = [] (double 
 std::function<double(double,double)> Generator::qtransferatan1_func = [](double Hod, double denom){return pow(std::abs(denom)*M_NUCLEON/HBARC/HBARC, 0.5*1) * atan_func(Hod, denom);};
 
 Generator::Generator()
-  : generator_type("white"),/* modelspace(NULL),*/ denominator_cutoff(1e-6)  , denominator_delta(0), denominator_delta_index(-1), denominator_partitioning(Epstein_Nesbet),  only_2b_eta(false), use_isospin_averaging(false), only_1b_eta(false)
+  : generator_type("white"), imcc_decoupling("both"),/* modelspace(NULL),*/ denominator_cutoff(1e-6)  , denominator_delta(0), denominator_delta_index(-1), denominator_partitioning(Epstein_Nesbet),  only_2b_eta(false), use_isospin_averaging(false), only_1b_eta(false)
 {}
+
+
+void Generator::SetIMCCDecoupling(std::string block)
+{
+   if (block != "both" and block != "xc" and block != "xa")
+   {
+      throw std::invalid_argument("IM-CC decoupling must be 'both', 'xc', or 'xa'; got '" + block + "'.");
+   }
+   imcc_decoupling = block;
+}
+
+
+namespace
+{
+bool IMCCDecouplesXC(const std::string &block)
+{
+   return block == "both" or block == "xc";
+}
+
+bool IMCCDecouplesXA(const std::string &block)
+{
+   return block == "both" or block == "xa";
+}
+
+using IMCCKetBlock = std::pair<arma::uvec, arma::uvec>;
+
+std::vector<IMCCKetBlock> GetIMCCTwoBodyBlocks(TwoBodyChannel &excluded_channel,
+                                                TwoBodyChannel &retained_channel,
+                                                const std::string &block)
+{
+   const auto excluded_with_c = excluded_channel.GetKetIndex_qc();
+   const auto excluded_without_c = VectorUnion(excluded_channel.GetKetIndex_qv(),
+                                                excluded_channel.GetKetIndex_qq());
+   const auto retained_with_c = VectorUnion(retained_channel.GetKetIndex_cc(),
+                                             retained_channel.GetKetIndex_vc());
+   const auto retained_without_c = retained_channel.GetKetIndex_vv();
+
+   if (block == "both")
+   {
+      return {{VectorUnion(excluded_with_c, excluded_without_c),
+               VectorUnion(retained_with_c, retained_without_c)}};
+   }
+
+   if (block == "xa")
+   {
+      // No C index occurs in H_XA: this is the pure-particle (pppp) block.
+      return {{excluded_without_c, retained_without_c}};
+   }
+
+   // H_XC is the complementary part of the full P-X mask: at least one C
+   // index occurs on either side of the two-body matrix element.
+   return {{VectorUnion(excluded_with_c, excluded_without_c), retained_with_c},
+           {excluded_with_c, retained_without_c}};
+}
+}
 
 
 
@@ -80,6 +135,11 @@ void Generator::AddToEta(Operator& H_s, Operator& H_d,  Operator& Eta_s)
    else if (generator_type == "shell-model-abs-gap-atan")     ConstructGenerator_ShellModel(abs_gap_angle);
    else if (generator_type == "shell-model-atan-npnh")        ConstructGenerator_ShellModel_NpNh(atan_func);
    else if (generator_type == "shell-model-imaginary-time")   ConstructGenerator_ShellModel(imaginarytime_func);
+   else if (generator_type == "imcc" or generator_type == "imcc-white") ConstructGenerator_IMCC(white_func);
+   else if (generator_type == "imcc-atan")                    ConstructGenerator_IMCC(atan_func);
+   else if (generator_type == "imcc-abs-gap-atan")            ConstructGenerator_IMCC(abs_gap_angle);
+   else if (generator_type == "imcc-imaginary-time")          ConstructGenerator_IMCC(imaginarytime_func);
+   else if (generator_type == "imcc-wegner")                  ConstructGenerator_IMCC(wegner_func);
    else if (generator_type == "hartree-fock")                 ConstructGenerator_HartreeFock();
    else if (generator_type == "1PA")                          ConstructGenerator_1PA(atan_func);
    else if (generator_type.find("qtransfer-atan") != std::string::npos )
@@ -107,6 +167,12 @@ Operator Generator::GetHod(Operator& H)
    for (auto sm : {"shell-model-wegner","shell-model","shell-model-atan","shell-model-abs-gap-atan","shell-model-imaginary-time"})
    {
       if (generator_type == sm )  return GetHod_ShellModel(H);
+   }
+   if (generator_type == "imcc" or generator_type == "imcc-white" or
+       generator_type == "imcc-atan" or generator_type == "imcc-imaginary-time" or
+       generator_type == "imcc-wegner" or generator_type == "imcc-abs-gap-atan")
+   {
+      return GetHod_IMCC(H);
    }
    std::cout << "GetHod not implemented for generator type " << generator_type << "   so you get zero." << std::endl;
    return 0*H; 
@@ -533,6 +599,96 @@ void Generator::ConstructGenerator_ShellModel(std::function<double (double,doubl
        ConstructGenerator_ShellModel_3body(etafunc);
     }
 
+}
+
+
+void Generator::ConstructGenerator_IMCC(std::function<double (double,double)>& etafunc)
+{
+   if (H->GetJRank() != 0 or H->GetTRank() != 0 or H->GetParity() != 0)
+   {
+      throw std::invalid_argument("The IM-CC generator is defined for a scalar Hamiltonian.");
+   }
+
+   const bool decouple_xc = IMCCDecouplesXC(imcc_decoupling);
+   const bool decouple_xa = IMCCDecouplesXA(imcc_decoupling);
+
+   // One-body X-C and X-A blocks can be selected independently. Keep every
+   // C-A and other P-P matrix element.
+   for (auto x : H->modelspace->qspace)
+   {
+      if (decouple_xc)
+      {
+         for (auto c : H->modelspace->core)
+         {
+            const double denominator = Get1bDenominator(x, c);
+            Eta->OneBody(x, c) = etafunc(H->OneBody(x, c), denominator);
+            // Fix the direction by the P-X partition. In particular, taking
+            // abs(denominator) must not make the reverse element symmetric.
+            Eta->OneBody(c, x) = -Eta->OneBody(x, c);
+         }
+      }
+      if (decouple_xa)
+      {
+         for (auto a : H->modelspace->valence)
+         {
+            const double denominator = Get1bDenominator(x, a);
+            Eta->OneBody(x, a) = etafunc(H->OneBody(x, a), denominator);
+            Eta->OneBody(a, x) = -Eta->OneBody(x, a);
+         }
+      }
+   }
+
+   if (only_1b_eta)
+      return;
+
+   // At IMSRG(2), H_XA is the core-free pppp block: an X-containing
+   // unoccupied pair (XA or XX) coupled to AA. H_XC is the complementary
+   // part of the full P-X mask, for which at least one two-body index is in C.
+   // Q_X-Q_X and P-P blocks remain untouched.
+   for (auto &iter : Eta->TwoBody.MatEl)
+   {
+      const size_t ch_bra = iter.first[0];
+      const size_t ch_ket = iter.first[1];
+      TwoBodyChannel &tbc_bra = H->modelspace->GetTwoBodyChannel(ch_bra);
+      TwoBodyChannel &tbc_ket = H->modelspace->GetTwoBodyChannel(ch_ket);
+      arma::mat &ETA2 = iter.second;
+      arma::mat &H2 = H->TwoBody.GetMatrix(ch_bra, ch_ket);
+
+      const auto forward_blocks = GetIMCCTwoBodyBlocks(tbc_bra, tbc_ket,
+                                                        imcc_decoupling);
+      for (const auto &ket_block : forward_blocks)
+      {
+         for (auto ibra : ket_block.first)
+         {
+            for (auto iket : ket_block.second)
+            {
+               const double denominator = Get2bDenominator(ch_bra, ch_ket, ibra, iket);
+               ETA2(ibra, iket) = etafunc(H2(ibra, iket), denominator);
+               if (ch_bra == ch_ket)
+                  ETA2(iket, ibra) = -ETA2(ibra, iket);
+            }
+         }
+      }
+
+      // A non-scalar channel block is not expected for H, but retaining this
+      // branch makes the projector mask complete for a general stored block.
+      if (ch_bra != ch_ket)
+      {
+         const auto reverse_blocks = GetIMCCTwoBodyBlocks(tbc_ket, tbc_bra,
+                                                           imcc_decoupling);
+         for (const auto &ket_block : reverse_blocks)
+         {
+            for (auto iket : ket_block.first)
+            {
+               for (auto ibra : ket_block.second)
+               {
+                  const double denominator = Get2bDenominator(ch_bra, ch_ket, ibra, iket);
+                  ETA2(ibra, iket) = etafunc(H2(ibra, iket), denominator);
+               }
+            }
+         }
+      }
+   }
 }
 
 
@@ -997,5 +1153,117 @@ Operator Generator::GetHod_ShellModel(Operator& H)
 
     return Hod;
 }
- 
+
+
+Operator Generator::GetHod_IMCC(Operator& H)
+{
+   Operator Hod = 0.0 * H;
+   const bool decouple_xc = IMCCDecouplesXC(imcc_decoupling);
+   const bool decouple_xa = IMCCDecouplesXA(imcc_decoupling);
+
+   for (auto x : H.modelspace->qspace)
+   {
+      if (decouple_xc)
+      {
+         for (auto c : H.modelspace->core)
+         {
+            Hod.OneBody(x, c) = H.OneBody(x, c);
+            Hod.OneBody(c, x) = H.OneBody(c, x);
+         }
+      }
+      if (decouple_xa)
+      {
+         for (auto a : H.modelspace->valence)
+         {
+            Hod.OneBody(x, a) = H.OneBody(x, a);
+            Hod.OneBody(a, x) = H.OneBody(a, x);
+         }
+      }
+   }
+
+   for (auto &iter : H.TwoBody.MatEl)
+   {
+      const size_t ch_bra = iter.first[0];
+      const size_t ch_ket = iter.first[1];
+      TwoBodyChannel &tbc_bra = H.modelspace->GetTwoBodyChannel(ch_bra);
+      TwoBodyChannel &tbc_ket = H.modelspace->GetTwoBodyChannel(ch_ket);
+      arma::mat &H2 = iter.second;
+      arma::mat &Hod2 = Hod.TwoBody.GetMatrix(ch_bra, ch_ket);
+
+      const auto forward_blocks = GetIMCCTwoBodyBlocks(tbc_bra, tbc_ket,
+                                                        imcc_decoupling);
+      for (const auto &ket_block : forward_blocks)
+      {
+         for (auto ibra : ket_block.first)
+         {
+            for (auto iket : ket_block.second)
+            {
+               Hod2(ibra, iket) = H2(ibra, iket);
+               if (ch_bra == ch_ket)
+                  Hod2(iket, ibra) = H2(iket, ibra);
+            }
+         }
+      }
+
+      if (ch_bra != ch_ket)
+      {
+         const auto reverse_blocks = GetIMCCTwoBodyBlocks(tbc_ket, tbc_bra,
+                                                           imcc_decoupling);
+         for (const auto &ket_block : reverse_blocks)
+         {
+            for (auto iket : ket_block.first)
+            {
+               for (auto ibra : ket_block.second)
+                  Hod2(ibra, iket) = H2(ibra, iket);
+            }
+         }
+      }
+   }
+
+   return Hod;
+}
+
+
+Operator Generator::GetIMCCPBlock(Operator& H)
+{
+   Operator HP = 0.0 * H;
+   HP.ZeroBody = H.ZeroBody;
+   const auto retained_orbits = VectorUnion(H.modelspace->core, H.modelspace->valence);
+
+   for (auto p : retained_orbits)
+   {
+      for (auto q : retained_orbits)
+         HP.OneBody(p, q) = H.OneBody(p, q);
+   }
+
+   for (auto &iter : H.TwoBody.MatEl)
+   {
+      const size_t ch_bra = iter.first[0];
+      const size_t ch_ket = iter.first[1];
+      TwoBodyChannel &tbc_bra = H.modelspace->GetTwoBodyChannel(ch_bra);
+      TwoBodyChannel &tbc_ket = H.modelspace->GetTwoBodyChannel(ch_ket);
+      arma::mat &H2 = iter.second;
+      arma::mat &HP2 = HP.TwoBody.GetMatrix(ch_bra, ch_ket);
+      const auto retained_bra = VectorUnion(tbc_bra.GetKetIndex_cc(),
+                                             tbc_bra.GetKetIndex_vc(),
+                                             tbc_bra.GetKetIndex_vv());
+      const auto retained_ket = VectorUnion(tbc_ket.GetKetIndex_cc(),
+                                             tbc_ket.GetKetIndex_vc(),
+                                             tbc_ket.GetKetIndex_vv());
+      for (auto ibra : retained_bra)
+      {
+         for (auto iket : retained_ket)
+            HP2(ibra, iket) = H2(ibra, iket);
+      }
+   }
+
+   return HP;
+}
+
+
+std::array<double,3> Generator::GetIMCCOffDiagonalNorms(Operator& H)
+{
+   Operator Hod = GetHod_IMCC(H);
+   return {Hod.OneBodyNorm(), Hod.TwoBodyNorm(), Hod.Norm()};
+}
 

@@ -55,6 +55,10 @@ namespace imsrg_util
    return out;
  }
 
+ // pair_tz = -1 (pp), 0 (pn), +1 (nn), or 2 (all pairs).
+ static Operator IsospinContactComponent_Op(ModelSpace& modelspace,
+                                            double a1, double a2, int pair_tz);
+
  /// Convenient way to generate pre-coded operators
  Operator OperatorFromString(ModelSpace& modelspace, std::string opname )
  {
@@ -159,12 +163,20 @@ namespace imsrg_util
       else if (opname == "SU4Casimir")    theop =  SU4Casimir_Op(modelspace) ;
       else if (opnamesplit[0] == "VContactIV" or opnamesplit[0] == "VContactIT")
       {
-         if (opnamesplit.size() > 2)
-            throw std::invalid_argument("Use VContactIV[_a1] or VContactIT[_a2].");
-         const double strength = opnamesplit.size() == 2 ? std::stod(opnamesplit[1]) : 1.0;
-         theop = opnamesplit[0] == "VContactIV"
-                   ? IsovectorContact_Op(modelspace,strength)
-                   : IsotensorContact_Op(modelspace,strength);
+         if (opnamesplit.size() > 3)
+            throw std::invalid_argument("Use VContactIV[_a1[_pair]] or VContactIT[_a2[_pair]]; pair = nn, pp, pn.");
+         const double strength = opnamesplit.size() >= 2 ? std::stod(opnamesplit[1]) : 1.0;
+         int pair_tz = 2; // No selector: preserve the complete contact operator.
+         if (opnamesplit.size() == 3)
+         {
+            if      (opnamesplit[2] == "nn") pair_tz = +1;
+            else if (opnamesplit[2] == "pp") pair_tz = -1;
+            else if (opnamesplit[2] == "pn") pair_tz = 0;
+            else throw std::invalid_argument("Contact pair must be nn, pp, or pn.");
+         }
+         const bool isovector = opnamesplit[0] == "VContactIV";
+         theop = IsospinContactComponent_Op(modelspace,
+                     isovector ? strength : 0.0, isovector ? 0.0 : strength, pair_tz);
       }
       else if (opnamesplit[0] == "VContact")
       {
@@ -2045,6 +2057,12 @@ static double ContactDeltaRadialIntegral(const std::array<std::pair<int,int>,4>&
 /// coincident spherical harmonics, with explicit jj-to-LS recoupling.
 Operator IsospinContact_Op(ModelSpace& modelspace, double a1, double a2)
 {
+   return IsospinContactComponent_Op(modelspace,a1,a2,2);
+}
+
+static Operator IsospinContactComponent_Op(ModelSpace& modelspace,
+                                          double a1, double a2, int pair_tz)
+{
    const double t_start = omp_get_wtime();
    const double hw = modelspace.GetHbarOmega();
    if (not std::isfinite(hw) or hw <= 0.0 or not std::isfinite(a1) or not std::isfinite(a2))
@@ -2114,6 +2132,9 @@ Operator IsospinContact_Op(ModelSpace& modelspace, double a1, double a2)
    for (int ch=0; ch<modelspace.GetNumberTwoBodyChannels(); ++ch)
    {
       TwoBodyChannel& tbc = modelspace.GetTwoBodyChannel(ch);
+      // Select the bare pair before HF/normal ordering/IMSRG. The complete
+      // pn block retains both the direct and charge-exchange contributions.
+      if (pair_tz != 2 and tbc.Tz != pair_tz) continue;
       const int nkets = tbc.GetNumberKets();
       for (int ibra=0; ibra<nkets; ++ibra)
       {

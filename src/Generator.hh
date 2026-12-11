@@ -36,6 +36,7 @@ class Generator
  public:
 
   std::string generator_type;
+  std::string imcc_decoupling;
 //  ModelSpace* modelspace;
   double denominator_cutoff;
   double denominator_delta;
@@ -59,6 +60,8 @@ class Generator
 
   Generator();
   void SetType(std::string g){generator_type = g;};
+  void SetIMCCDecoupling(std::string block);
+  std::string GetIMCCDecoupling() const { return imcc_decoupling; };
   void SetDenominatorPartitioning(std::string dp); 
   std::string GetType(){return generator_type;};
   void Update(Operator& H_s, Operator& Eta_s);
@@ -78,6 +81,11 @@ class Generator
   void ConstructGenerator_SingleRef(std::function<double (double,double)>& etafunc );
   void ConstructGenerator_SingleRef_3body(std::function<double (double,double)>& etafunc );
   void ConstructGenerator_ShellModel(std::function<double (double,double)>& eta_func);
+  /// Decouple selected IM-CC blocks between the retained space P=C+A and X.
+  /// imcc_decoupling="xc" selects X-C one-body terms and P-X two-body terms
+  /// containing at least one C index. "xa" selects X-A one-body terms and the
+  /// core-free pppp block (XA/XX pairs coupled to AA). "both" is their union.
+  void ConstructGenerator_IMCC(std::function<double (double,double)>& eta_func);
   void ConstructGenerator_ShellModel_3body(std::function<double (double,double)>& eta_func);
   void ConstructGenerator_ShellModel_NpNh(std::function<double(double,double)>& eta_func);
   void ConstructGenerator_HartreeFock();
@@ -93,6 +101,11 @@ class Generator
   Operator GetHod_SingleRef( Operator& H );
   Operator GetHod_ShellModel( Operator& H );
   Operator GetHod_GradeTransfer(const Operator& op, bool lowering_only=false) const;
+  Operator GetHod_IMCC( Operator& H );
+  /// Return P H P at IMSRG(2), represented in the parent allocation with all
+  /// matrix elements carrying an X index set to zero.
+  Operator GetIMCCPBlock( Operator& H );
+  std::array<double,3> GetIMCCOffDiagonalNorms(Operator& H);
   
 
 };

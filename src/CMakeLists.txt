@@ -518,6 +518,10 @@ add_test(NAME Factorized COMMAND ${Python3_EXECUTABLE} ../test/UnitTestFactorize
 add_test(NAME Triples COMMAND ${Python3_EXECUTABLE} ../test/UnitTestTriples.py)
 add_test(NAME Tensor COMMAND ${Python3_EXECUTABLE} ../test/UnitTestTensor.py)
 add_test(NAME NormalOrdering COMMAND ${Python3_EXECUTABLE} ../test/UnitTestNormalOrdering.py)
+if(IMSRG_BUILD_PYTHON_BINDINGS)
+    add_test(NAME IMCC COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/UnitTestIMCC.py)
+    set_tests_properties(IMCC PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:pyIMSRG>;OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+endif()
 
 option(IMSRG_ENABLE_MPI "Enable MPI for two-body charge generation" OFF)
 if(IMSRG_ENABLE_MPI)
