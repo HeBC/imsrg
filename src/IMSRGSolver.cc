@@ -88,17 +88,11 @@ void IMSRGSolver::SetUseFactorizedSplitBCH(bool b)
     throw std::invalid_argument("Factorized splitting needs earlier Omegas; /dev/null discards them");
   use_factorized_split_bch = b;
   InvalidateSplitCache();
-  InvalidateGathererCache();
   if (b)
   {
     // Preserve every existing ordered factor, including any HG slots. Future
     // factors are split normally; no previously accumulated Omega is dropped.
     hunter_gatherer = false;
-    use_two_omega_bch = false;
-    use_two_gatherers = false;
-    first_gatherer_saved = Operator();
-    first_gatherer_source = Operator();
-    gatherer_source = Operator();
   }
   else if (!Omega.empty())
   {
@@ -245,11 +239,6 @@ void IMSRGSolver::NewOmega()
     Omega.back().Erase();
     return;
   }
-  if (use_two_omega_bch)
-  {
-    GatherOmega();
-    return;
-  }
   H_saved = FlowingOps[0];
   std::cout << "pushing back another Omega. Omega.size = " << Omega.size()
             << " , operator size = " << Omega.front().Size() / 1024. / 1024. << " MB"
@@ -291,9 +280,6 @@ void IMSRGSolver::NewOmega()
 }
 
 // Use a hunter-gatherer approach to finding Omega.
-// The legacy mode below keeps one gatherer. SetUseTwoGatherers adds a second
-// gatherer only when the first would cross its norm cap; thereafter G1 is frozen
-// and only G2 absorbs the hunter. The separate hunter limit remains small.
 // We only store two Omega operators, the "hunter" and the "gatherer".
 // The hunter is updated by the generator eta with the BCH formula
 // exp[Omega_h(s+ds)] = exp[eta(s)]*exp[Omega_h(s)]
@@ -309,64 +295,6 @@ void IMSRGSolver::NewOmega()
 void IMSRGSolver::GatherOmega()
 {
   std::cout << "gathering Omega. " << std::endl;
-  if (use_two_gatherers)
-  {
-    ValidateGathererState();
-    auto &hunter = Omega.back();
-    auto &active = Omega[Omega.size() - 2];
-    const double hunter_norm = hunter.Norm();
-    if (!std::isfinite(hunter_norm))
-      throw std::invalid_argument("The hunter norm must be finite");
-    if (hunter_norm != 0.0)
-    {
-      Operator candidate = BCH::BCH_Product(hunter, active);
-      if (!std::isfinite(candidate.Norm()))
-        throw std::runtime_error("Gathering produced a non-finite Magnus operator");
-      if (Omega.size() == 2 && candidate.Norm() > omega_norm_max)
-      {
-        if (active.Norm() == 0.0)
-        {
-          // One oversized first step can be split exactly: collinear pieces
-          // commute, so exp(h)=exp(h-G1)exp(G1). Keep the norm below the cap
-          // even if floating-point rounding slightly enlarges scaled G1.
-          Operator first = hunter * ((omega_norm_max / hunter_norm) *
-                                   (1.0 - 8.0 * std::numeric_limits<double>::epsilon()));
-          if (first.Norm() > omega_norm_max)
-            first *= std::nextafter(omega_norm_max / first.Norm(), 0.0);
-          Operator remainder = hunter - first;
-          active = std::move(first);
-          hunter = std::move(remainder);
-          InvalidateGathererCache();
-        }
-        else
-        {
-          // Freeze G1 BEFORE the candidate crosses the cap. The entire
-          // hunter becomes G2, preserving exp(h)exp(G1) at the transition.
-          // Thus the frozen norm can be slightly below omega_norm_max.
-          if (gatherer_source_valid && gatherer_source_settings == GathererSettings())
-          {
-            first_gatherer_saved = std::move(H_saved);
-            first_gatherer_source = std::move(gatherer_source);
-            first_gatherer_source_valid = true;
-          }
-          else first_gatherer_source_valid = false;
-          InvalidateGathererCache(false);
-        }
-        // The former back() is now G2; append only the new zero hunter.
-        Omega.emplace_back(Eta);
-        Omega.back().Erase();
-      }
-      else
-      {
-        active = std::move(candidate);
-        hunter.Erase();
-        InvalidateGathererCache(Omega.size() == 2);
-      }
-    }
-    UpdateGathererCache();
-    FlowingOps[0] = H_saved;
-    return;
-  }
   if (Omega.size() < 2 ) 
   {
     auto &last = Omega.back();
@@ -381,15 +309,6 @@ void IMSRGSolver::GatherOmega()
     gatherer = BCH::BCH_Product(hunter, gatherer);
   }
   hunter.Erase();
-  if (use_two_omega_bch)
-  {
-    gatherer_source_valid = false;
-    UpdateGathererCache();
-    // The BCH product is itself truncated. Keep the returned Hamiltonian and
-    // subsequent observable transformations consistent after a final gather.
-    FlowingOps[0] = H_saved;
-    return;
-  }
   H_saved = *H_0;
   for (size_t i = 0; i < Omega.size() - 1; i++)
   {
@@ -397,154 +316,22 @@ void IMSRGSolver::GatherOmega()
   }
 }
 
-void IMSRGSolver::InvalidateGathererCache(bool first)
-{
-  gatherer_source_valid = false;
-  if (first) first_gatherer_source_valid = false;
-}
 
-void IMSRGSolver::ValidateGathererState() const
-{
-  if (!use_two_gatherers) return;
-  if (!hunter_gatherer || !use_two_omega_bch || n_omega_written != 0 ||
-      Omega.size() < 2 || Omega.size() > 3)
-    throw std::invalid_argument("Two gatherers require [G1,h] or [G1,G2,h] in memory");
-  if (!(omega_norm_max > 0.0) || !std::isfinite(omega_norm_max) ||
-      !(hunter_norm_max >= 0.0) || !std::isfinite(hunter_norm_max))
-    throw std::invalid_argument("Two gatherers require a positive finite G1 cap and a nonnegative finite hunter limit");
-  if (!std::isfinite(Omega.front().Norm()) || Omega.front().Norm() > omega_norm_max)
-    throw std::invalid_argument("The first gatherer exceeds SetOmegaNormMax; set the cap before supplying G1");
-  if (Commutator::use_imsrg3 || BCH::use_brueckner_bch || BCH::use_goose_tank_correction || BCH::bch_skip_ieq1)
-    throw std::invalid_argument("Two gatherers require the scalar factorized BCH approximation without IMSRG(3), Brueckner, goose-tank, or skip-i=1 modes");
-  if (!(BCH::bch_transform_threshold > 0.0) || !std::isfinite(BCH::bch_transform_threshold))
-    throw std::invalid_argument("Two gatherers require a positive finite BCH transform threshold");
-  const auto validate_operator = [&](const Operator &op, bool is_generator)
-  {
-    if (!op.modelspace || op.modelspace != H_0->modelspace || op.GetJRank() != 0 ||
-        op.GetTRank() != 0 || op.GetParity() != 0 || !op.IsNumberConserving() ||
-        op.GetParticleRank() > 2 || op.ThreeBody.IsAllocated())
-      throw std::invalid_argument("Two gatherers require scalar rank-at-most-two operators sharing the Hamiltonian ModelSpace");
-    if (is_generator ? (!op.IsAntiHermitian() || op.IsHermitian())
-                     : (!op.IsHermitian() || op.IsAntiHermitian()))
-      throw std::invalid_argument("Two gatherers require a Hermitian Hamiltonian and anti-Hermitian Magnus operators");
-  };
-  validate_operator(*H_0, false);
-  for (const auto &omega : Omega) validate_operator(omega, true);
-}
 
 void IMSRGSolver::SetHunterGatherer(bool b)
 {
   if (b && use_factorized_split_bch) SetUseFactorizedSplitBCH(false);
-  if (!b && use_two_gatherers) SetUseTwoGatherers(false);
   hunter_gatherer = b;
-  if (!b) use_two_omega_bch = false;
-  InvalidateGathererCache();
 }
 
-void IMSRGSolver::SetUseTwoOmegaBCH(bool b)
-{
-  if (!b && use_two_gatherers)
-    throw std::invalid_argument("Disable two-gatherer mode before disabling its ordered BCH transformation");
-  if (b && (Omega.size() > (use_two_gatherers ? 3u : 2u) || n_omega_written != 0))
-    throw std::invalid_argument("Enable two-Omega BCH before creating more than two Magnus segments or writing them to scratch");
-  use_two_omega_bch = b;
-  if (b)
-  {
-    use_factorized_split_bch = false;
-    InvalidateSplitCache();
-    hunter_gatherer = true;
-  }
-  InvalidateGathererCache();
-}
 
-void IMSRGSolver::SetUseTwoGatherers(bool b)
-{
-  if (b == use_two_gatherers) return;
-  if (b)
-  {
-    if (Omega.empty() || Omega.size() > 2 || n_omega_written != 0)
-      throw std::invalid_argument("Enable two gatherers with one hunter or one gatherer plus hunter, before scratch output");
-    if (!(omega_norm_max > 0.0) || !std::isfinite(omega_norm_max))
-      throw std::invalid_argument("SetOmegaNormMax must be a positive finite cap for the first gatherer");
-    if (Omega.size() == 2 && (!std::isfinite(Omega.front().Norm()) || Omega.front().Norm() > omega_norm_max))
-      throw std::invalid_argument("The existing first gatherer exceeds SetOmegaNormMax");
-    if (Omega.size() == 1)
-    {
-      // Preserve the existing sole Omega as the hunter; the first gatherer
-      // starts empty. No second gatherer is allocated until rollover.
-      Omega.emplace_front(Omega.back());
-      Omega.front().Erase();
-    }
-    use_two_gatherers = true;
-    use_factorized_split_bch = false;
-    InvalidateSplitCache();
-    use_two_omega_bch = true;
-    hunter_gatherer = true;
-  }
-  else
-  {
-    if (Omega.size() == 3)
-    {
-      if (Omega[1].Norm() != 0.0)
-        throw std::invalid_argument("Reset the two-gatherer solver before returning to one gatherer; G2 cannot be discarded");
-      Omega.erase(Omega.begin() + 1);
-    }
-    use_two_gatherers = false;
-  }
-  InvalidateGathererCache();
-}
 
 void IMSRGSolver::SetOmegaNormMax(double x)
 {
-  if (use_two_gatherers)
-  {
-    if (!(x > 0.0) || !std::isfinite(x))
-      throw std::invalid_argument("The first-gatherer norm cap must be positive and finite");
-    if (!Omega.empty() && Omega.front().Norm() > x)
-      throw std::invalid_argument("The new first-gatherer cap is below the existing G1 norm");
-  }
   omega_norm_max = x;
 }
 
-void IMSRGSolver::SetHunterNormMax(double x)
-{
-  if (!(x >= 0.0) || !std::isfinite(x))
-    throw std::invalid_argument("The hunter norm limit must be nonnegative and finite; zero gathers every step");
-  hunter_norm_max = x;
-}
 
-void IMSRGSolver::UpdateGathererCache()
-{
-  ValidateGathererState();
-  if (!hunter_gatherer || n_omega_written != 0 ||
-      (Omega.size() != 2 && !(use_two_gatherers && Omega.size() == 3)))
-    throw std::invalid_argument("Ordered hunter-gatherer BCH requires one or two gatherers and one hunter in memory");
-  const auto settings = GathererSettings();
-  if (gatherer_source_settings != settings) InvalidateGathererCache();
-  if (gatherer_source_valid) return;
-  if (use_two_gatherers && Omega.size() == 3)
-  {
-    if (!first_gatherer_source_valid)
-    {
-      auto first = BCH::BCH_TransformWithSource(*H_0, Omega.front());
-      first_gatherer_saved = std::move(first.first);
-      first_gatherer_source = std::move(first.second);
-      first_gatherer_source_valid = true;
-    }
-    auto prepared = BCH::BCH_TransformWithSource(first_gatherer_saved, Omega[1],
-                                                Omega.front(), first_gatherer_source);
-    H_saved = std::move(prepared.first);
-    gatherer_source = std::move(prepared.second);
-  }
-  else
-  {
-    auto prepared = BCH::BCH_TransformWithSource(*H_0, Omega.front());
-    H_saved = std::move(prepared.first);
-    gatherer_source = std::move(prepared.second);
-  }
-  gatherer_source_settings = settings;
-  gatherer_source_valid = true;
-}
 
 void IMSRGSolver::UpdateH()
 {
@@ -554,25 +341,11 @@ void IMSRGSolver::UpdateH()
     FlowingOps[0] = ApplySplitStage(H_saved, Omega.back(), split_sources, 0, 1, false).first;
     return;
   }
-  ValidateGathererState();
-  if (use_two_omega_bch && Omega.size() >= 2)
-  {
-    UpdateGathererCache();
-    if (use_two_gatherers && Omega.size() == 3)
-      FlowingOps[0] = BCH::BCH_TransformFromSources(H_saved, Omega.back(),
-                        Omega.front(), first_gatherer_source, Omega[1], gatherer_source);
-    else
-      FlowingOps[0] = BCH::BCH_TransformFromSource(H_saved, Omega.back(), Omega.front(), gatherer_source);
-  }
-  else
-  {
-    FlowingOps[0] = BCH::BCH_Transform((Omega.size() + n_omega_written) < 2 ? *H_0 : H_saved, Omega.back());
-  }
+  FlowingOps[0] = BCH::BCH_Transform((Omega.size() + n_omega_written) < 2 ? *H_0 : H_saved, Omega.back());
 }
 
 void IMSRGSolver::SetHin(Operator &H_in)
 {
-  InvalidateGathererCache();
   modelspace = H_in.GetModelSpace();
   H_0 = &H_in;
   FlowingOps[0] = H_in;
@@ -588,15 +361,6 @@ void IMSRGSolver::SetHin(Operator &H_in)
     InvalidateSplitCache();
     return;
   }
-  if (use_two_omega_bch)
-  {
-    // A replacement reference Hamiltonian starts a fresh two-Omega evolution.
-    Omega.assign(use_two_gatherers ? 2 : 1, Eta);
-    first_gatherer_saved = Operator();
-    first_gatherer_source = Operator();
-    H_saved = H_in;
-    return;
-  }
   if (Omega.back().Norm() > 1e-6)
   {
     NewOmega();
@@ -610,14 +374,8 @@ void IMSRGSolver::SetHin(Operator &H_in)
 void IMSRGSolver::SetOmega(size_t i, Operator &om)
 {
   if (use_factorized_split_bch && (i + 1 != Omega.size())) InvalidateSplitCache();
-  if (use_two_omega_bch && i > (use_two_gatherers ? 2u : 1u))
-    throw std::invalid_argument("The requested Omega index exceeds the selected gatherer/hunter capacity");
-  if (use_two_gatherers && i == 0 &&
-      (!std::isfinite(om.Norm()) || om.Norm() > omega_norm_max))
-    throw std::invalid_argument("The supplied first gatherer exceeds SetOmegaNormMax");
   if ((i + 1) > Omega.size())
   {
-    InvalidateGathererCache(); // Resizing changes the meaning of the old hunter slot.
     if (use_factorized_split_bch)
     {
       Operator empty = Eta;
@@ -626,8 +384,6 @@ void IMSRGSolver::SetOmega(size_t i, Operator &om)
     }
     else Omega.resize(i + 1);
   }
-  else if (i == 0) InvalidateGathererCache();
-  else if (i + 1 < Omega.size()) InvalidateGathererCache(false);
   Omega[i] = om;
 }
 
@@ -635,7 +391,6 @@ void IMSRGSolver::Reset()
 {
   s = 0;
   Eta.Erase();
-  InvalidateGathererCache();
   if (use_factorized_split_bch)
   {
     CleanupScratch();
@@ -644,15 +399,6 @@ void IMSRGSolver::Reset()
     H_saved = *H_0;
     FlowingOps[0] = *H_0;
     InvalidateSplitCache();
-    return;
-  }
-  if (use_two_omega_bch)
-  {
-    Omega.assign(use_two_gatherers ? 2 : 1, Eta);
-    first_gatherer_saved = Operator();
-    first_gatherer_source = Operator();
-    H_saved = *H_0;
-    FlowingOps[0] = *H_0;
     return;
   }
   Omega.resize(0);
@@ -724,16 +470,6 @@ void IMSRGSolver::Solve()
   if (use_factorized_split_bch && method != "magnus" && method != "magnus_euler" &&
       method != "magnus_backoff" && method != "magnus_modified_euler")
     throw std::invalid_argument("Factorized splitting supports magnus_euler, magnus_backoff, and magnus_modified_euler");
-  if (use_two_omega_bch)
-  {
-    if (method != "magnus" && method != "magnus_euler" && method != "magnus_backoff" && method != "magnus_modified_euler")
-      throw std::invalid_argument("Two-Omega BCH supports magnus_euler, magnus_backoff, and magnus_modified_euler");
-    // Validate and synchronize manually supplied Omegas before generating eta.
-    if (Omega.size() == 1) BCH::BCH_TransformWithSource(*H_0, Omega.front());
-    // Two-gatherer methods also support direct C++ entry, so they synchronize
-    // at their own entry point before constructing eta or updating the hunter.
-    if (!use_two_gatherers) UpdateH();
-  }
 
   if (s < 1e-4)
     WriteFlowStatusHeader(std::cout);
@@ -807,17 +543,17 @@ void IMSRGSolver::Solve_flow_euler()
 // This is the default solver
 void IMSRGSolver::Solve_magnus_euler()
 {
-  if (use_two_gatherers || use_factorized_split_bch) UpdateH();
+  if (use_factorized_split_bch) UpdateH();
   istep = 0;
 
   generator.Update(FlowingOps[0], Eta);
   // Eta.PrintTwoBody();
   // SRS noticed this on June 12 2024. If these two parameters are equal, and especially if we're using the hunter-gatherer mode, then we become sensitive to
   // numerical precision when deciding if we should split omega, leading to machine-dependent behavior.
-  if ( std::abs( EffectiveHunterNormMax() - norm_domega)<1e-6 )
+  if ( std::abs( omega_norm_max - norm_domega)<1e-6 )
   {
      norm_domega += 1e-4;
-     std::cout << __func__ << ":  adjusting norm_domega to " << norm_domega << "  to avoid numerical trouble, since the hunter norm limit = " << EffectiveHunterNormMax() << std::endl;
+     std::cout << __func__ << ":  adjusting norm_domega to " << norm_domega << "  to avoid numerical trouble, since the hunter norm limit = " << omega_norm_max << std::endl;
   }
 
   Elast = H_0->ZeroBody;
@@ -843,7 +579,7 @@ void IMSRGSolver::Solve_magnus_euler()
       break;
     }
     double norm_omega = Omega.back().Norm();
-    if (norm_omega > EffectiveHunterNormMax())
+    if (norm_omega > omega_norm_max)
     {
       if (hunter_gatherer)
       {
@@ -854,19 +590,13 @@ void IMSRGSolver::Solve_magnus_euler()
         NewOmega();
       }
       norm_omega = 0;
-      if (use_two_omega_bch)
-      {
-        generator.Update(FlowingOps[0], Eta);
-        norm_eta = Eta.Norm();
-        if (norm_eta < eta_criterion) break;
-      }
     }
     // ds should never be more than 1, as this is over-rotating
     // Also, since we check if ||Omega|| < omega_norm_max, if we choose ds so that ||Omega|| = omega_norm_max, then we become sensitive
     // to numerical precision details when evaluating the inequality and behavior becomes machine dependent. So we add 1e-5 to the omega_norm_max
     // option to ensure that we're definitely on one side of the inequality.
     if (magnus_adaptive)
-      ds = std::min( { norm_domega / norm_eta,   norm_domega / norm_eta / (norm_omega + 1.0e-9),    (use_two_gatherers && hunter_norm_max == 0.0 ? norm_domega : EffectiveHunterNormMax()+1e-5) / norm_eta, ds_max   });
+      ds = std::min( { norm_domega / norm_eta,   norm_domega / norm_eta / (norm_omega + 1.0e-9),    (omega_norm_max+1e-5) / norm_eta, ds_max   });
     ds = std::min(ds, smax - s);
 
     s += ds;
@@ -894,7 +624,7 @@ void IMSRGSolver::Solve_magnus_euler()
 /// Modification added by Matthias
 void IMSRGSolver::Solve_magnus_backoff()
 {
-  if (use_two_gatherers || use_factorized_split_bch) UpdateH();
+  if (use_factorized_split_bch) UpdateH();
   istep = 0;
 
   generator.Update(FlowingOps[0], Eta);
@@ -926,7 +656,7 @@ void IMSRGSolver::Solve_magnus_backoff()
       ds = new_ds;
     }
     double norm_omega = Omega.back().Norm();
-    if (norm_omega > EffectiveHunterNormMax())
+    if (norm_omega > omega_norm_max)
     {
       //               if ( perturbative_triples )
       //               {
@@ -943,19 +673,11 @@ void IMSRGSolver::Solve_magnus_backoff()
         NewOmega();
       }
       norm_omega = 0;
-      if (use_two_omega_bch)
-      {
-        generator.Update(FlowingOps[0], Eta);
-        norm_eta = Eta.Norm();
-        if (norm_eta < eta_criterion) break;
-      }
     }
     // ds should never be more than 1, as this is over-rotating
     // if (magnus_adaptive)
     //    ds = std::min( std::min( std::min(norm_domega/norm_eta, norm_domega /
     //    norm_eta / (norm_omega+1.0e-9)), omega_norm_max/norm_eta), ds_max);
-    if (use_two_gatherers && magnus_adaptive && hunter_norm_max > 0.0)
-      ds = std::min(ds, (hunter_norm_max + 1e-5) / norm_eta);
     ds = std::min(ds, smax - s);
 
     s += ds;
@@ -1020,7 +742,7 @@ void IMSRGSolver::Solve_magnus_backoff()
 
 void IMSRGSolver::Solve_magnus_modified_euler()
 {
-  if (use_two_gatherers || use_factorized_split_bch) UpdateH();
+  if (use_factorized_split_bch) UpdateH();
   istep = 0;
   //   generator.Update(&FlowingOps[0],&Eta);
   generator.Update(FlowingOps[0], Eta);
@@ -1034,21 +756,13 @@ void IMSRGSolver::Solve_magnus_modified_euler()
   {
     double norm_eta = Eta.Norm();
     double norm_omega = Omega.back().Norm();
-    if (norm_omega > EffectiveHunterNormMax())
+    if (norm_omega > omega_norm_max)
     {
       NewOmega();
       norm_omega = 0;
-      if (use_two_omega_bch)
-      {
-        generator.Update(FlowingOps[0], Eta);
-        norm_eta = Eta.Norm();
-        if (norm_eta < eta_criterion) break;
-      }
     }
     // ds should never be more than 1, as this is over-rotating
     ds = std::min(std::min(norm_domega / norm_eta, norm_domega / norm_eta / (norm_omega + 1.0e-9)), ds_max);
-    if (use_two_gatherers && hunter_norm_max > 0.0)
-      ds = std::min(ds, (hunter_norm_max + 1e-5) / norm_eta);
     if (s + ds > smax)
       ds = smax - s;
     s += ds;
@@ -1397,7 +1111,7 @@ void IMSRGSolver::operator()(const std::deque<Operator> &x, std::deque<Operator>
   {
 
     double norm_omega = Omega.back().Norm();
-    if (norm_omega > EffectiveHunterNormMax()) // This doesn't seem to works so well just yet...
+    if (norm_omega > omega_norm_max) // This doesn't seem to works so well just yet...
     {
       NewOmega();
       norm_omega = 0;
@@ -1493,11 +1207,6 @@ Operator IMSRGSolver::Transform(Operator &&OpIn)
 Operator IMSRGSolver::InverseTransform(Operator &OpIn)
 {
   if (use_factorized_split_bch) return TransformSplit(OpIn, 0, true);
-  ValidateGathererState();
-  if (use_two_gatherers && Omega.size() == 3)
-    return BCH::BCH_Transform(OpIn, -Omega.front(), -Omega[1], -Omega.back());
-  if (use_two_omega_bch && Omega.size() == 2)
-    return BCH::BCH_Transform(OpIn, -Omega.front(), -Omega.back());
   //  if (OpIn.GetJRank()+OpIn.GetTRank()+OpIn.GetParity()>0)
   //  {
   //    OpIn.ResetTensorTransformFirstPass();
@@ -1517,18 +1226,6 @@ Operator IMSRGSolver::InverseTransform(Operator &OpIn)
 Operator IMSRGSolver::Transform_Partial(Operator &OpIn, int n)
 {
   if (use_factorized_split_bch) return TransformSplit(OpIn, n);
-  ValidateGathererState();
-  if (use_two_gatherers)
-  {
-    if (Omega.size() == 3 && n <= 0)
-      return BCH::BCH_Transform(OpIn, Omega.back(), Omega[1], Omega.front());
-    if (Omega.size() == 3 && n == 1)
-      return BCH::BCH_Transform(OpIn, Omega.back(), Omega[1]);
-    if (n == int(Omega.size()) - 1)
-      return BCH::BCH_TransformWithSource(OpIn, Omega.back()).first;
-  }
-  if (use_two_omega_bch && Omega.size() == 2 && n <= 0)
-    return BCH::BCH_Transform(OpIn, Omega.back(), Omega.front());
   Operator OpOut = OpIn;
   if (OpOut.GetParticleRank() == 1)
     OpOut.SetParticleRank(2);
@@ -1587,7 +1284,7 @@ Operator IMSRGSolver::Transform_Partial(Operator &OpIn, int n)
 
 Operator IMSRGSolver::Transform_Partial(Operator &&OpIn, int n)
 {
-  if (use_two_omega_bch || use_factorized_split_bch)
+  if (use_factorized_split_bch)
     return Transform_Partial(OpIn, n);
   //  cout << "Calling r-value version of Transform_Partial, n = " << n << endl;
   Operator OpOut = OpIn;
@@ -1648,8 +1345,6 @@ void IMSRGSolver::FlushOmegaToScratch()
     Omega.back().Erase();
     return;
   }
-  if (use_two_omega_bch)
-    throw std::invalid_argument("Two-Omega BCH keeps its hunter and gatherer in memory; scratch flushing is unsupported");
   if (scratchdir.find("/dev/null") != std::string::npos)
     return; // if we're writing to /dev/null, we'd better not try to erase things
   if (scratchdir == "")

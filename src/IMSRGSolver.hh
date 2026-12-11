@@ -64,30 +64,6 @@ class IMSRGSolver
   bool hunter_gatherer;
   bool perturbative_triples;
 
-  // Opt-in: cache rank-two sources for returns across exponential boundaries.
-  // The original option retains one gatherer plus hunter; two gatherers is separate.
-  bool use_two_omega_bch = false;
-  // Two large gatherers plus the small hunter: [G1,h] -> [G1,G2,h].
-  // G1 is capped by omega_norm_max and freezes when G2 is first created.
-  bool use_two_gatherers = false;
-  double hunter_norm_max = 0.1;
-  bool first_gatherer_source_valid = false;
-  Operator first_gatherer_saved;
-  Operator first_gatherer_source;
-  bool gatherer_source_valid = false;
-  Operator gatherer_source;
-  std::vector<double> gatherer_source_settings;
-  void UpdateGathererCache();
-  void SetUseTwoOmegaBCH(bool b=true);
-  bool GetUseTwoOmegaBCH() const { return use_two_omega_bch; }
-  void SetUseTwoGatherers(bool b=true);
-  bool GetUseTwoGatherers() const { return use_two_gatherers; }
-  void SetHunterNormMax(double x); // Two-gatherer mode only; zero gathers every step.
-  double GetHunterNormMax() const { return hunter_norm_max; }
-  double EffectiveHunterNormMax() const { return use_two_gatherers ? hunter_norm_max : omega_norm_max; }
-  void InvalidateGathererCache(bool first=true);
-  void ValidateGathererState() const;
-
   // Ordinary Magnus splitting with retained 223 sources across ALL segments.
   // No gatherer is merged; SetOmegaNormMax remains the split threshold.
   bool use_factorized_split_bch = false;
@@ -150,7 +126,7 @@ class IMSRGSolver
   Operator Transform(Operator&& OpIn);
   Operator InverseTransform(Operator& OpIn);
   Operator GetOmega(int i){return Omega[i];};
-  std::deque<Operator>& GetOmega() { InvalidateGathererCache(); InvalidateSplitCache(); return Omega; }
+  std::deque<Operator>& GetOmega() { InvalidateSplitCache(); return Omega; }
   void SetOmega(size_t i, Operator& om);
   size_t GetOmegaSize(){return Omega.size();};
   int GetNOmegaWritten(){return n_omega_written;};
