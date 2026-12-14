@@ -8,6 +8,8 @@
 #include <gsl/gsl_integration.h>
 #include <gsl/gsl_sf_laguerre.h>
 #include <cmath>
+#include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <memory>
@@ -56,14 +58,6 @@ double gradient_scaled(int na, int la, int ja2, int nb, int lb, int jb2)
        * AngMom::SixJ(ja2/2.0,1,jb2/2.0,lb,0.5,la);
 }
 
-struct WeightedRadial {
-  const Orbit& a;
-  const Orbit& b;
-  int power;
-  double radius_over_b;
-  int electron_k;
-};
-
 // (2/3) I(k,1,1,1;r) for a uniform sphere, with t=r/R. The k=1
 // normalization is the D profile used by KSHELL's primed operators.
 double scaled_charge_weight(double t, int electron_k)
@@ -79,6 +73,141 @@ double scaled_charge_weight(double t, int electron_k)
   return u*((2*k+1)/(3*k)-u_to_2k/(k*(2*k+3)));
 }
 
+// BB (1971), Eqs. (3)-(10). For a uniform sphere each coefficient is
+// polynomial inside and a sum of t^q log(t)^j outside. Store both pieces
+// so that repeated HO integrals need no nested radial quadratures.
+struct RadialSeries {
+  std::map<int,long double> inside;
+  std::map<std::pair<int,int>,long double> outside;
+
+  void add(const RadialSeries& source, int sign, bool times_potential=false)
+  {
+    for (const auto& term : source.inside) {
+      const long double c=sign*term.second;
+      if (times_potential) {
+        inside[term.first]+=1.5L*c;
+        inside[term.first+2]-=0.5L*c;
+      } else {
+        inside[term.first]+=c;
+      }
+    }
+    for (const auto& term : source.outside) {
+      auto powers=term.first;
+      if (times_potential) --powers.first;
+      outside[powers]+=sign*term.second;
+    }
+  }
+
+  // Apply p/t^p integral_0^t s^(p-1) f(s) ds. The integration constant
+  // makes both pieces agree at t=1, including when q=-p generates a log.
+  void average(int p)
+  {
+    long double surface=0;
+    for (auto& term : inside) {
+      term.second*=p/(static_cast<long double>(p)+term.first);
+      surface+=term.second;
+    }
+    decltype(outside) integral;
+    for (const auto& term : outside) {
+      const int q=term.first.first, j=term.first.second;
+      const int a=p+q;
+      if (a==0) {
+        integral[{-p,j+1}]+=p*term.second/(j+1);
+      } else {
+        long double c=p*term.second/a;
+        for (int i=j; i>0; --i) {
+          integral[{q,i}]+=c;
+          c*=-static_cast<long double>(i)/a;
+        }
+        integral[{q,0}]+=c;
+        surface-=c;
+      }
+    }
+    integral[{-p,0}]+=surface;
+    outside.swap(integral);
+  }
+
+  long double value(long double t) const
+  {
+    long double result=0;
+    if (t<=1) {
+      for (const auto& term : inside)
+        result+=term.second*std::pow(t,term.first);
+    } else {
+      const long double log_t=std::log(t);
+      for (const auto& term : outside)
+        result+=term.second*std::pow(t,term.first.first)*std::pow(log_t,term.first.second);
+    }
+    return result;
+  }
+};
+
+long double binomial(int n, int r)
+{
+  long double result=1;
+  for (int i=1; i<=std::min(r,n-r); ++i)
+    result=result*(n-i+1)/i;
+  return result;
+}
+
+struct BBWeight {
+  int legacy_k=0;
+  RadialSeries profile;
+  long double normalization=1;
+
+  BBWeight(int k, int m, int n, int rho)
+  {
+    if (k<1 || rho<0 || rho>n || n>m || m>std::numeric_limits<int>::max()/2 ||
+        k>(std::numeric_limits<int>::max()-m)/2)
+      throw std::invalid_argument("BB I requires k_e >= 1 and 0 <= rho <= n <= m with representable powers");
+    if (m==1 && rho==1 && k<=4) {
+      legacy_k=k; // Preserve the existing quadrature and KSHELL normalization.
+      return;
+    }
+    profile.inside[0]=profile.outside[{0,0}]=1;
+    if (rho==0) return;  // BB Eq. (11)
+
+    // Collect the coefficients of (m_e R)^(m-n) (W R)^(n-rho) (alpha Z)^rho
+    // in H+h (even order) or t(D+d) (odd order). At each step retain only
+    // terms that can contribute to the requested monomial.
+    using Layer=std::map<std::pair<int,int>,RadialSeries>;
+    Layer current;
+    current[{0,0}]=std::move(profile);
+    for (int order=1; order<=m; ++order) {
+      Layer next;
+      const int sign=(order%2==1) ? 1 : -1;
+      for (const auto& term : current) {
+        const int b=term.first.first, c=term.first.second;
+        if (order-1-b<m-n) next[{b,c}].add(term.second,1);
+        if (b-c<n-rho) next[{b+1,c}].add(term.second,sign);
+        if (c<rho) next[{b+1,c+1}].add(term.second,sign,true);
+      }
+      const int p=(order%2==1) ? order+2*k : order;
+      for (auto& term : next) term.second.average(p);
+      current.swap(next);
+    }
+    profile=std::move(current.at({n,rho}));
+    const int nu=(m%2==1) ? n/2 : (n+1)/2;
+    normalization=((nu%2==1) ? -1 : 1)*binomial(m/2,nu)*binomial(n,rho);
+  }
+
+  // The legacy primed KSHELL operators use (2/3)*I. The unique operator
+  // restores the full BB normalization after integration.
+  double scaled(double t) const
+  {
+    if (legacy_k) return scaled_charge_weight(t,legacy_k);
+    return static_cast<double>(profile.value(t)/(1.5L*normalization));
+  }
+};
+
+struct WeightedRadial {
+  const Orbit& a;
+  const Orbit& b;
+  int power;
+  double radius_over_b;
+  const BBWeight& weight;
+};
+
 double weighted_integrand(double x, void* raw)
 {
   const auto& p=*static_cast<WeightedRadial*>(raw);
@@ -86,7 +215,7 @@ double weighted_integrand(double x, void* raw)
   const double log_norm=std::log(2.0)+0.5*(std::lgamma(p.a.n+1.0)+std::lgamma(p.b.n+1.0)
                            -std::lgamma(p.a.n+p.a.l+1.5)-std::lgamma(p.b.n+p.b.l+1.5));
   const double t=x/p.radius_over_b;
-  const double weight=scaled_charge_weight(t,p.electron_k);
+  const double weight=p.weight.scaled(t);
   return std::exp(log_norm-x*x+(2.0+p.a.l+p.b.l+p.power)*std::log(x))
        * gsl_sf_laguerre_n(p.a.n,p.a.l+0.5,x*x)
        * gsl_sf_laguerre_n(p.b.n,p.b.l+0.5,x*x)*weight;
@@ -97,9 +226,9 @@ double weighted_integrand(double x, void* raw)
 // resolutions detects a failure to converge. The HO tail beyond xmax is
 // exponentially negligible (at least 12 oscillator lengths past its scale).
 double weighted_radial(const Orbit& a, const Orbit& b, int power, double radius_over_b,
-                       int electron_k=1)
+                       const BBWeight& weight)
 {
-  WeightedRadial data{a,b,power,radius_over_b,electron_k};
+  WeightedRadial data{a,b,power,radius_over_b,weight};
   gsl_function f; f.function=&weighted_integrand; f.params=&data;
   const double xmax=std::sqrt(2.0*(a.n+b.n)+a.l+b.l+power+3.0)+12.0;
   const double split=std::min(radius_over_b,xmax);
@@ -176,13 +305,14 @@ double charge_radius(ModelSpace& ms, double radius_fm)
   return (1.15+1.8*std::pow(A,-2.0/3.0)-1.2*std::pow(A,-4.0/3.0))*std::cbrt(A);
 }
 
-Operator unique_moment(ModelSpace& ms, int K, int N, double radius_over_b, int electron_k=1)
+Operator unique_moment(ModelSpace& ms, int K, int N, double radius_over_b,
+                       const BBWeight* weight=nullptr)
 {
   if (K<1 || K==std::numeric_limits<int>::max() ||
       N<0 || N>(std::numeric_limits<int>::max()-K)/2)
     throw std::invalid_argument("UniqueForbidden requires K>=1 and N>=0 with representable K+2N");
   const int power=K+2*N;
-  const bool weighted=radius_over_b>0.0;
+  const bool weighted=weight!=nullptr;
   Operator op(ms,K+1,1,K%2,2);
   op.SetHermitian(); // Both charge directions, as in the original unique constructor.
   std::map<std::array<int,4>,double> radial_cache;
@@ -196,7 +326,7 @@ Operator unique_moment(ModelSpace& ms, int K, int N, double radius_over_b, int e
       auto found=radial_cache.find(key);
       if (found==radial_cache.end()) {
         // Convert the shared (2/3)*I convention to BB's full I.
-        const double integral=weighted ? 1.5*weighted_radial(a,b,power,radius_over_b,electron_k)
+        const double integral=weighted ? 1.5*weighted_radial(a,b,power,radius_over_b,*weight)
                                        : RadialIntegral(a.n,a.l,b.n,b.l,power);
         found=radial_cache.emplace(key,integral).first;
       }
@@ -209,6 +339,16 @@ Operator unique_moment(ModelSpace& ms, int K, int N, double radius_over_b, int e
   return op;
 }
 } // namespace
+
+double BB_CoulombI(int electron_k, int m, int n, int rho, double r_fm, double radius_fm)
+{
+  if (!std::isfinite(r_fm) || r_fm<0 || !std::isfinite(radius_fm) || radius_fm<=0)
+    throw std::invalid_argument("BB I requires finite r >= 0 and R > 0");
+  const BBWeight weight(electron_k,m,n,rho);
+  const double result=1.5*weight.scaled(r_fm/radius_fm);
+  if (!std::isfinite(result)) throw std::overflow_error("Nonfinite BB weight");
+  return result;
+}
 
 Operator UniqueForbidden_ChargeExchange_CS(ModelSpace& ms, int K, int N)
 {
@@ -223,12 +363,20 @@ Operator UniqueForbidden_I1111_ChargeExchange_CS(ModelSpace& ms, int K, int N, d
 Operator UniqueForbidden_Coulomb_ChargeExchange_CS(ModelSpace& ms, int K, int N,
                                                    int electron_k, double radius_fm)
 {
-  if (electron_k<1 || electron_k>4)
-    throw std::invalid_argument("Implemented BB charge weights have electron k=1 through 4");
-  const double radius_over_b=charge_radius(ms,radius_fm)/oscillator_length(ms);
+  return UniqueForbidden_Coulomb_ChargeExchange_CS(ms,K,N,electron_k,1,1,1,radius_fm);
+}
+
+Operator UniqueForbidden_Coulomb_ChargeExchange_CS(ModelSpace& ms, int K, int N,
+                                                   int electron_k, int m, int n, int rho,
+                                                   double radius_fm)
+{
+  const BBWeight weight(electron_k,m,n,rho);
+  const double radius=charge_radius(ms,radius_fm);
+  if (rho==0) return UniqueForbidden_ChargeExchange_CS(ms,K,N);
+  const double radius_over_b=radius/oscillator_length(ms);
   if (!(radius_over_b>0.0) || !std::isfinite(radius_over_b))
     throw std::invalid_argument("BB charge radius is outside the oscillator scale");
-  return unique_moment(ms,K,N,radius_over_b,electron_k);
+  return unique_moment(ms,K,N,radius_over_b,&weight);
 }
 
 Operator FirstForbiddenBetaDecay_Op(ModelSpace& ms, const std::string& name,
@@ -276,7 +424,7 @@ Operator FirstForbiddenBetaDecay_Op(ModelSpace& ms, const std::string& name,
         const std::array<int,4> key={a.n,a.l,c.n,c.l};
         auto radial=radial_cache.find(key);
         if (radial==radial_cache.end()) {
-          const double integral=weighted ? weighted_radial(a,c,power,radius_fm/b)
+          const double integral=weighted ? weighted_radial(a,c,power,radius_fm/b,BBWeight(1,1,1,1))
                                          : RadialIntegral(a.n,a.l,c.n,c.l,power);
           radial=radial_cache.emplace(key,std::pow(b,power)*integral).first;
         }

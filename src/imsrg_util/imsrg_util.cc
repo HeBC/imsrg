@@ -123,12 +123,18 @@ namespace imsrg_util
         const int K=integer(opnamesplit[1]);
         const int N=opnamesplit.size()>=3 ? integer(opnamesplit[2]) : 0;
         if (opnamesplit.size()>=4) {
-          static const std::map<std::string,int> electron_k_for_weight={
-            {"I1111",1},{"I2111",2},{"I3111",3},{"I4111",4}
-          };
-          const auto weight=electron_k_for_weight.find(opnamesplit[3]);
-          if (weight==electron_k_for_weight.end())
-            throw std::invalid_argument("Use BB charge weight I1111, I2111, I3111 or I4111");
+          // BB index order k_e,m,n,rho. Hyphens allow multi-digit indices.
+          const auto& token=opnamesplit[3];
+          if (token.empty() || token.front()!='I')
+            throw std::invalid_argument("Expected a BB weight such as I1211 or I1-2-1-1");
+          auto fields=split_string(token.substr(1), "-");
+          if (fields.size()==1 && token.size()==5)
+            fields={token.substr(1,1),token.substr(2,1),token.substr(3,1),token.substr(4,1)};
+          if (fields.size()!=4)
+            throw std::invalid_argument("Expected four BB indices k_e,m,n,rho");
+          for (const auto& field : fields)
+            if (field.empty() || field.find_first_not_of("0123456789")!=std::string::npos)
+              throw std::invalid_argument("Invalid BB weight: "+token);
           double radius_fm=0.0;
           if (opnamesplit.size()==5) {
             size_t used=0;
@@ -136,7 +142,8 @@ namespace imsrg_util
             if (used!=opnamesplit[4].size())
               throw std::invalid_argument("Invalid BB charge radius");
           }
-          theop=UniqueForbidden_Coulomb_ChargeExchange_CS(modelspace,K,N,weight->second,radius_fm);
+          theop=UniqueForbidden_Coulomb_ChargeExchange_CS(modelspace,K,N,integer(fields[0]),
+                          integer(fields[1]),integer(fields[2]),integer(fields[3]),radius_fm);
         } else {
           theop=UniqueForbidden_ChargeExchange_CS(modelspace,K,N);
         }

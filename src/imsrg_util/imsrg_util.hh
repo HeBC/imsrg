@@ -98,9 +98,15 @@ namespace imsrg_util
  // radius_fm is the charge-surface radius; zero selects KSHELL's Brown radius.
  Operator UniqueForbidden_I1111_ChargeExchange_CS(ModelSpace& modelspace, int K, int N,
                                                   double radius_fm=0.0);
- // Uniform-sphere BB I(k_e,1,1,1;r) for electron partial waves k_e=1..4.
+ // Full uniform-sphere Behrens-Buehring weight, in Eq. (10) index order.
+ // Both lengths use fm. The scalar evaluator requires a positive surface radius.
+ double BB_CoulombI(int electron_k, int m, int n, int rho, double r_fm, double radius_fm);
+ // Short form for I(k_e,1,1,1;r). Zero radius selects the Brown radius.
  Operator UniqueForbidden_Coulomb_ChargeExchange_CS(ModelSpace& modelspace, int K, int N,
                                                     int electron_k, double radius_fm=0.0);
+ Operator UniqueForbidden_Coulomb_ChargeExchange_CS(ModelSpace& modelspace, int K, int N,
+                                                    int electron_k, int m, int n, int rho,
+                                                    double radius_fm=0.0);
  // KSHELL's nine first-forbidden operators as physical CS reduced matrix elements.
  // name: 0rs, 0sp, 0rsd, 1r, 1rs, 1p, 1rd, 1rsd, 2rs.
  // Coordinate operators allow r -> r^(1+2N); gradients currently require N=0.
